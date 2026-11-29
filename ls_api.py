@@ -776,6 +776,9 @@ def _etsy_shop():
     return _etsy_shop_cache['id']
 
 
+_ETSY_RC_SKUS = {}   # receipt_id -> [(listing_id, sku)] de la derniere lecture
+
+
 def _etsy_paid_receipts():
     """Commandes Etsy payees recentes (4 jours) -> ([receipt_id], [(receipt_id, [listing_id])])."""
     shop = _etsy_shop()
@@ -786,6 +789,8 @@ def _etsy_paid_receipts():
         rid = str(r.get('receipt_id'))
         ids.append(rid)
         lst.append((rid, [str(t.get('listing_id')) for t in (r.get('transactions') or []) if t.get('listing_id')]))
+    for r in data.get('results', []):
+        _ETSY_RC_SKUS[str(r.get('receipt_id'))] = [(str(t.get('listing_id')), str(t.get('sku') or '')) for t in (r.get('transactions') or []) if t.get('listing_id')]
     return ids, lst
 
 
@@ -1327,7 +1332,7 @@ def _stock_sync_core(dry):
         actions, blocked, newly_sold = list(price_actions), [], []
         cands = []
         etsy_sale_keys = set()
-        new_sale_ids = set()
+        new_sale_ids, new_sale_skus = set(), {}
         try:
             rc_ids, rc_listings = _etsy_paid_receipts()
             seen_rc = st.get('etsy_rc')
@@ -1335,7 +1340,13 @@ def _stock_sync_core(dry):
                 for rid, lids in rc_listings:
                     if rid not in seen_rc:
                         new_sale_ids |= set(lids)
-            st['etsy_rc'] = sorted(set(seen_rc or []) | set(rc_ids))[-400:]
+                        for _lid, _sku in _ETSY_RC_SKUS.get(rid, []):
+                            if _sku:
+                                new_sale_skus[_sku] = _lid
+            _reg = {i.get('sku') for i in items.values() if i.get('sku')}
+            # une commande dont le SKU n'est pas encore au registre reste « non vue » : elle sera rapprochee au passage suivant
+            _ok = rc_ids if seen_rc is None else [r for r in rc_ids if all((s in _reg) for _l, s in _ETSY_RC_SKUS.get(r, []) if s)]
+            st['etsy_rc'] = sorted(set(seen_rc or []) | set(_ok))[-400:]
         except Exception:
             pass  # autorisation « transactions_r » absente ou Etsy injoignable : on retombe sur la detection classique
         _ph('recus etsy')
@@ -1355,6 +1366,12 @@ def _stock_sync_core(dry):
                         gone = list(gone) + ['etsy']
                 except Exception:
                     pass
+            # Vente Etsy sur une annonce jamais vue active au registre (article enregistre apres la vente) : rapprochement par SKU
+            if 'etsy' not in gone and not er.get('active') and it.get('sku') in new_sale_skus and any((it['p'].get(p) or {}).get('active') for p in ok_plats if p != 'etsy'):
+                it['p'].setdefault('etsy', {'id': str(new_sale_skus[it['sku']]), 'shop': None})
+                it['p']['etsy']['active'] = True
+                etsy_sale_keys.add(k)
+                gone = list(gone) + ['etsy']
             if gone:
                 cands.append((k, it, gone))
         # Une annonce Shopify absente de la liste « achetable » n'est PAS forcement vendue : brouillon, archivee,
