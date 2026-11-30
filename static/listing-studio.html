@@ -1520,6 +1520,7 @@ Safety and honesty rules:
 - Only for clearly electrical items (lamp, light fixture, clock): one short sentence that it has European wiring (about 220V) and needs a converter or rewiring for US use.
 - Never invent facts that are not visible or in the seller notes: no dimensions, weight, maker, date, material or function. If unsure, stay general.
 - FORBIDDEN words: perfect, remarkable, magnificent, exceptional, stunning, wonderful, exquisite, timeless, spirit, soul, journey, treasure, superb, outstanding, fantastic, incredible, splendid, gorgeous, rare, unique, must-have, one of a kind. Measured appreciative words (charming, rustic, graphic, warm, handsome, well balanced, classic) are fine, used sparingly.
+- TRADEMARK RULE: never write "butter bell" (registered trademark) anywhere: not in the title, tags, keywords, materials or description. For such an object use "butter crock", "butter keeper" or "French butter dish".
 - COLOUR RULE: never use a colour name that is also a food name for pottery or ceramics (not mustard yellow: use golden yellow, ochre or amber).
 - Plain ASCII only: no accented letters, no curly quotes, no fractions (write 5.5 not 5 1/2). Write inches as "in", never with a quote mark.
 - FORBIDDEN openings: This authentic, This vintage, This antique, This piece, Originally used, Originating from, Beautiful. Start with the object itself, its maker, its use or one precise visible detail.
@@ -1583,6 +1584,12 @@ async function generateOne(idx) {
 
     let desc = dm[1].trim().replace(/^```(html)?/i, '').replace(/```$/, '').trim();
     if (!/^<div/i.test(desc)) desc = WRAP_OPEN + desc + '</div>';
+
+    // marques deposees : jamais dans une annonce (filet de securite, en plus de la regle du prompt)
+    const noTM = s => String(s).replace(/butter[\s-]*bells?/gi, m => /s$/i.test(m) ? 'butter crocks' : 'butter crock');
+    const cleanTM = o => Array.isArray(o) ? o.map(cleanTM) : (o && typeof o === 'object') ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, cleanTM(v)])) : (typeof o === 'string' ? noTM(o) : o);
+    desc = noTM(desc);
+    Object.assign(g, cleanTM(g));
 
     // les mesures donnees doivent TOUJOURS figurer dans la description : sinon on fait ajouter le paragraphe manquant
     if (convHint(art.keywords) && !/\d[\d.,]*\s*(cm|in)\b/i.test(htmlToPlain(desc))) {
