@@ -2857,3 +2857,28 @@ def ls_ebay_oauth_status():
                         'error': None if ok else str(j)[:300]})
     except Exception as e:
         return jsonify({'connected': False, 'error': str(e)[:300]})
+
+
+
+# --------------------------------------------------------------------------
+# Sonde LECTURE SEULE vers l'API Sell eBay (migration Trading -> REST), avec le jeton OAuth.
+#   GET /ls/ebay_probe?p=/sell/inventory/v1/inventory_item&limit=5
+# --------------------------------------------------------------------------
+@ls_bp.route('/ls/ebay_probe')
+def ls_ebay_probe():
+    p = (request.args.get('p') or '').strip()
+    if not p.startswith('/sell/') or '..' in p:
+        return jsonify({'error': 'chemin refuse'}), 400
+    try:
+        tk = _ebay_user_token()
+        params = {k: v for k, v in request.args.items() if k != 'p'}
+        r = requests.get('https://api.ebay.com' + p, params=params,
+                         headers={'Authorization': 'Bearer ' + tk, 'Accept': 'application/json',
+                                  'Content-Language': 'en-US', 'X-EBAY-C-MARKETPLACE-ID': 'EBAY_US'}, timeout=30)
+        try:
+            j = r.json() if r.content else {}
+        except Exception:
+            j = {'raw': r.text[:500]}
+        return jsonify({'http': r.status_code, 'data': j})
+    except Exception as e:
+        return jsonify({'error': str(e)[:300]}), 500
