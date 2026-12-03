@@ -2764,3 +2764,96 @@ def _price_align(it, e, ok_plats, out):  # noqa: F811
             it['pb'] = {p: round(v, 2) for p, v in cur.items()}
     except Exception:
         pass
+
+
+
+# --------------------------------------------------------------------------
+# eBay OAuth utilisateur : remplace le jeton Auth'n'Auth des API Trading (fin le 30/06/2027)
+#   GET /ls/ebay_oauth_start?ru=<RuName>  -> page d'autorisation eBay
+#   GET /ls/ebay_oauth_callback           -> retour eBay : affiche le refresh token (a coller dans Render : EBAY_REFRESH_TOKEN)
+#   GET /ls/ebay_oauth_status             -> test : lit les profils de livraison avec le jeton OAuth
+# --------------------------------------------------------------------------
+EBAY_OAUTH_SCOPES = ' '.join([
+    'https://api.ebay.com/oauth/api_scope/sell.inventory',
+    'https://api.ebay.com/oauth/api_scope/sell.account',
+    'https://api.ebay.com/oauth/api_scope/sell.fulfillment',
+])
+EBAY_TOKEN_URL = 'https://api.ebay.com/identity/v1/oauth2/token'
+_EBAY_OAUTH = {'refresh': '', 'access': '', 'exp': 0}
+
+
+def _ebay_basic():
+    c = _creds()
+    return 'Basic ' + base64.b64encode(('%s:%s' % (c['app'], c['cert'])).encode()).decode()
+
+
+def _ebay_user_token():
+    """Jeton d'acces OAuth utilisateur, renouvele avec le refresh token (variable EBAY_REFRESH_TOKEN)."""
+    now = time.time()
+    if _EBAY_OAUTH['access'] and _EBAY_OAUTH['exp'] > now + 60:
+        return _EBAY_OAUTH['access']
+    rt = (os.environ.get('EBAY_REFRESH_TOKEN') or _EBAY_OAUTH['refresh'] or '').strip()
+    if not rt:
+        raise StoreError("eBay OAuth non connecte : ouvre /ls/ebay_oauth_start?ru=TON_RUNAME")
+    r = requests.post(EBAY_TOKEN_URL,
+                      headers={'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': _ebay_basic()},
+                      data={'grant_type': 'refresh_token', 'refresh_token': rt, 'scope': EBAY_OAUTH_SCOPES}, timeout=30)
+    j = r.json() if r.content else {}
+    if r.status_code != 200 or not j.get('access_token'):
+        raise StoreError('eBay OAuth : %s %s' % (r.status_code, str(j.get('error_description') or j.get('error') or r.text)[:160]))
+    _EBAY_OAUTH['access'] = j['access_token']
+    _EBAY_OAUTH['exp'] = now + int(j.get('expires_in') or 7200)
+    return _EBAY_OAUTH['access']
+
+
+@ls_bp.route('/ls/ebay_oauth_start')
+def ls_ebay_oauth_start():
+    from urllib.parse import quote
+    from flask import redirect
+    ru = (os.environ.get('EBAY_RUNAME') or request.args.get('ru') or '').strip()
+    app_id = _creds()['app']
+    if not ru or not app_id:
+        return 'RuName ou identifiant application manquant : ouvre /ls/ebay_oauth_start?ru=TON_RUNAME', 400
+    url = ('https://auth.ebay.com/oauth2/authorize?client_id=%s&response_type=code&redirect_uri=%s&scope=%s&state=%s&prompt=login'
+           % (quote(app_id, safe=''), quote(ru, safe=''), quote(EBAY_OAUTH_SCOPES, safe=''), quote(ru, safe='')))
+    return redirect(url)
+
+
+@ls_bp.route('/ls/ebay_oauth_callback')
+def ls_ebay_oauth_callback():
+    code = request.args.get('code', '')
+    ru = (os.environ.get('EBAY_RUNAME') or request.args.get('state') or '').strip()
+    if not code or not ru:
+        return 'Autorisation refusee ou incomplete : ' + xml_escape(request.query_string.decode()[:200]), 400
+    r = requests.post(EBAY_TOKEN_URL,
+                      headers={'Content-Type': 'application/x-www-form-urlencoded', 'Authorization': _ebay_basic()},
+                      data={'grant_type': 'authorization_code', 'code': code, 'redirect_uri': ru}, timeout=30)
+    j = r.json() if r.content else {}
+    if r.status_code != 200 or not j.get('refresh_token'):
+        return 'Echec de l\'echange du code : ' + xml_escape(str(j or r.text)[:300]), 400
+    _EBAY_OAUTH['refresh'] = j['refresh_token']
+    _EBAY_OAUTH['access'] = j.get('access_token', '')
+    _EBAY_OAUTH['exp'] = time.time() + int(j.get('expires_in') or 7200)
+    days = int(int(j.get('refresh_token_expires_in') or 0) / 86400)
+    page = ('<html><body style="font-family:sans-serif;max-width:720px;margin:30px auto">'
+            '<h2>eBay OAuth connecte</h2>'
+            '<p>Copie cette valeur dans Render &gt; Environment, variable <b>EBAY_REFRESH_TOKEN</b> (valable environ %d jours), puis enregistre.</p>'
+            '<textarea readonly onclick="this.select()" style="width:100%%;height:140px">%s</textarea>'
+            '<p>En attendant, la connexion fonctionne jusqu\'au prochain redemarrage du serveur.</p>'
+            '<p><a href="/ls/ebay_oauth_status">Tester la connexion</a></p></body></html>') % (days, xml_escape(j['refresh_token']))
+    return page
+
+
+@ls_bp.route('/ls/ebay_oauth_status')
+def ls_ebay_oauth_status():
+    try:
+        tk = _ebay_user_token()
+        r = requests.get('https://api.ebay.com/sell/account/v1/fulfillment_policy', params={'marketplace_id': 'EBAY_US'},
+                         headers={'Authorization': 'Bearer ' + tk}, timeout=30)
+        j = r.json() if r.content else {}
+        ok = r.status_code == 200
+        return jsonify({'connected': ok, 'http': r.status_code,
+                        'policies': [p.get('name') for p in (j.get('fulfillmentPolicies') or [])][:20],
+                        'error': None if ok else str(j)[:300]})
+    except Exception as e:
+        return jsonify({'connected': False, 'error': str(e)[:300]})
