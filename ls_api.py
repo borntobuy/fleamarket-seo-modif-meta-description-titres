@@ -3046,3 +3046,112 @@ def _ebay_create_inventory(d, title, description, price, ship_id, pay_id, ret_id
         except Exception:
             pass
         raise
+
+
+
+# --------------------------------------------------------------------------
+# Migration en masse des annonces Trading -> Inventory API (thread de fond, 1 annonce par appel).
+#   POST /ls/ebay_migrate_all   {"ids": [...], "confirm": "MIGRER", "pause": 1.5}
+#   GET  /ls/ebay_migrate_status
+#   POST /ls/ebay_migrate_stop
+# --------------------------------------------------------------------------
+_MIG = {'running': False, 'stop': False, 'total': 0, 'done': 0, 'ok': 0, 'already': 0, 'failed': [],
+        'started': 0.0, 'finished': 0.0, 'note': '', 'last': ''}
+
+
+def _mig_one(lid):
+    tk = _ebay_user_token()
+    r = requests.post('https://api.ebay.com/sell/inventory/v1/bulk_migrate_listing',
+                      json={'requests': [{'listingId': lid}]}, timeout=90,
+                      headers={'Authorization': 'Bearer ' + tk, 'Content-Type': 'application/json',
+                               'Accept': 'application/json', 'Content-Language': 'en-US'})
+    try:
+        j = r.json() if r.content else {}
+    except Exception:
+        j = {}
+    x = (j.get('responses') or [{}])[0]
+    sc = x.get('statusCode') or r.status_code
+    errs = x.get('errors') or (j.get('errors') or [])
+    msg = str((errs[0].get('message') if errs else '') or '')[:160]
+    sku = ((x.get('inventoryItems') or [{}])[0]).get('sku', '')
+    return sc, msg, sku, r.status_code
+
+
+def _mig_worker(ids, pause):
+    consec = 0
+    try:
+        for lid in ids:
+            if _MIG['stop']:
+                _MIG['note'] = 'arrete a la demande'
+                break
+            res = (0, '', '', 0)
+            for attempt in range(3):
+                try:
+                    res = _mig_one(lid)
+                except Exception as e:
+                    res = (0, 'exception %s' % str(e)[:100], '', 0)
+                if res[0] in (200, 409) or res[0] not in (0, 429, 500, 502, 503):
+                    break
+                time.sleep(5 * (attempt + 1))
+            sc, msg, sku, http = res
+            _MIG['last'] = '%s:%s' % (lid, sc)
+            if sc == 200:
+                _MIG['ok'] += 1
+                consec = 0
+            elif sc == 409 and 'already migrated' in msg.lower():
+                _MIG['already'] += 1
+                consec = 0
+            else:
+                consec += 1
+                if len(_MIG['failed']) < 300:
+                    _MIG['failed'].append([lid, sc, msg, sku])
+            _MIG['done'] += 1
+            if http == 429 or 'limit' in msg.lower():
+                _MIG['note'] = 'limite eBay atteinte : arret'
+                break
+            if consec >= 8:
+                _MIG['note'] = '8 echecs de suite : arret'
+                break
+            time.sleep(pause)
+    except Exception as e:
+        _MIG['note'] = 'erreur : %s' % str(e)[:150]
+    finally:
+        _MIG['running'] = False
+        _MIG['finished'] = time.time()
+
+
+@ls_bp.route('/ls/ebay_migrate_all', methods=['POST'])
+def ls_ebay_migrate_all():
+    d = request.json or {}
+    ids = []
+    for i in (d.get('ids') or []):
+        i = str(i).strip()
+        if i.isdigit() and i not in ids:
+            ids.append(i)
+    if d.get('confirm') != 'MIGRER' or not ids or len(ids) > 3000:
+        return jsonify({'error': 'ids (1 a 3000) et confirm=MIGRER requis'}), 400
+    if _MIG['running']:
+        return jsonify({'error': 'migration deja en cours'}), 409
+    try:
+        pause = max(0.5, min(float(d.get('pause') or 1.5), 10))
+    except Exception:
+        pause = 1.5
+    _MIG.update({'running': True, 'stop': False, 'total': len(ids), 'done': 0, 'ok': 0, 'already': 0,
+                 'failed': [], 'started': time.time(), 'finished': 0.0, 'note': '', 'last': ''})
+    threading.Thread(target=_mig_worker, args=(ids, pause), daemon=True).start()
+    return jsonify({'started': True, 'total': len(ids)}), 202
+
+
+@ls_bp.route('/ls/ebay_migrate_status')
+def ls_ebay_migrate_status():
+    m = dict(_MIG)
+    m['failed_count'] = len(m['failed'])
+    m['failed'] = m['failed'][-15:]
+    m['now'] = time.time()
+    return jsonify(m)
+
+
+@ls_bp.route('/ls/ebay_migrate_stop', methods=['POST'])
+def ls_ebay_migrate_stop():
+    _MIG['stop'] = True
+    return jsonify({'stopping': True})
