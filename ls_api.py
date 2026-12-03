@@ -2882,3 +2882,29 @@ def ls_ebay_probe():
         return jsonify({'http': r.status_code, 'data': j})
     except Exception as e:
         return jsonify({'error': str(e)[:300]}), 500
+
+
+
+# --------------------------------------------------------------------------
+# Migration Trading -> Inventory API (bulkMigrateListing), 5 annonces max par appel.
+#   POST /ls/ebay_migrate   {"ids": ["123", ...], "confirm": "MIGRER"}
+# --------------------------------------------------------------------------
+@ls_bp.route('/ls/ebay_migrate', methods=['POST'])
+def ls_ebay_migrate():
+    d = request.json or {}
+    ids = [str(i).strip() for i in (d.get('ids') or []) if str(i).strip().isdigit()]
+    if d.get('confirm') != 'MIGRER' or not 1 <= len(ids) <= 5:
+        return jsonify({'error': 'ids (1 a 5) et confirm=MIGRER requis'}), 400
+    try:
+        tk = _ebay_user_token()
+        r = requests.post('https://api.ebay.com/sell/inventory/v1/bulk_migrate_listing',
+                          json={'requests': [{'listingId': i} for i in ids]},
+                          headers={'Authorization': 'Bearer ' + tk, 'Content-Type': 'application/json',
+                                   'Accept': 'application/json', 'Content-Language': 'en-US'}, timeout=60)
+        try:
+            j = r.json() if r.content else {}
+        except Exception:
+            j = {'raw': r.text[:500]}
+        return jsonify({'http': r.status_code, 'data': j})
+    except Exception as e:
+        return jsonify({'error': str(e)[:300]}), 500
