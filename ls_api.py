@@ -3059,54 +3059,66 @@ _MIG = {'running': False, 'stop': False, 'total': 0, 'done': 0, 'ok': 0, 'alread
         'started': 0.0, 'finished': 0.0, 'note': '', 'last': ''}
 
 
-def _mig_one(lid):
+def _mig_batch(lids):
     tk = _ebay_user_token()
     r = requests.post('https://api.ebay.com/sell/inventory/v1/bulk_migrate_listing',
-                      json={'requests': [{'listingId': lid}]}, timeout=90,
+                      json={'requests': [{'listingId': i} for i in lids]}, timeout=120,
                       headers={'Authorization': 'Bearer ' + tk, 'Content-Type': 'application/json',
                                'Accept': 'application/json', 'Content-Language': 'en-US'})
     try:
         j = r.json() if r.content else {}
     except Exception:
         j = {}
-    x = (j.get('responses') or [{}])[0]
-    sc = x.get('statusCode') or r.status_code
-    errs = x.get('errors') or (j.get('errors') or [])
-    msg = str((errs[0].get('message') if errs else '') or '')[:160]
-    sku = ((x.get('inventoryItems') or [{}])[0]).get('sku', '')
-    return sc, msg, sku, r.status_code
+    out = {}
+    resp = j.get('responses') or []
+    for x in resp:
+        errs = x.get('errors') or []
+        out[str(x.get('listingId'))] = (x.get('statusCode') or r.status_code,
+                                        str((errs[0].get('message') if errs else '') or '')[:160],
+                                        ((x.get('inventoryItems') or [{}])[0]).get('sku', ''))
+    gerr = '' if resp else str((((j.get('errors') or [{}])[0]).get('message')) or '')[:160]
+    return out, r.status_code, gerr
 
 
 def _mig_worker(ids, pause):
     consec = 0
     try:
-        for lid in ids:
+        for k in range(0, len(ids), 3):
             if _MIG['stop']:
                 _MIG['note'] = 'arrete a la demande'
                 break
-            res = (0, '', '', 0)
+            grp = ids[k:k + 3]
+            todo = list(grp)
+            res = {}
             for attempt in range(3):
                 try:
-                    res = _mig_one(lid)
+                    out, http, gerr = _mig_batch(todo)
                 except Exception as e:
-                    res = (0, 'exception %s' % str(e)[:100], '', 0)
-                if res[0] in (200, 409) or res[0] not in (0, 429, 500, 502, 503):
+                    out, http, gerr = {}, 0, 'exception %s' % str(e)[:100]
+                for lid in todo:
+                    res[lid] = out.get(lid) or (http or 0, gerr or 'pas de reponse', '')
+                todo = [lid for lid in todo if res[lid][0] in (0, 429, 500, 502, 503)]
+                if not todo:
                     break
                 time.sleep(5 * (attempt + 1))
-            sc, msg, sku, http = res
-            _MIG['last'] = '%s:%s' % (lid, sc)
-            if sc == 200:
-                _MIG['ok'] += 1
-                consec = 0
-            elif sc == 409 and 'already migrated' in msg.lower():
-                _MIG['already'] += 1
-                consec = 0
-            else:
-                consec += 1
-                if len(_MIG['failed']) < 300:
-                    _MIG['failed'].append([lid, sc, msg, sku])
-            _MIG['done'] += 1
-            if http == 429 or 'limit' in msg.lower():
+            limit = False
+            for lid in grp:
+                sc, msg, sku = res[lid]
+                _MIG['last'] = '%s:%s' % (lid, sc)
+                if sc == 200:
+                    _MIG['ok'] += 1
+                    consec = 0
+                elif sc == 409 and 'already migrated' in msg.lower():
+                    _MIG['already'] += 1
+                    consec = 0
+                else:
+                    consec += 1
+                    if len(_MIG['failed']) < 300:
+                        _MIG['failed'].append([lid, sc, msg, sku])
+                _MIG['done'] += 1
+                if sc == 429 or 'limit' in msg.lower():
+                    limit = True
+            if limit:
                 _MIG['note'] = 'limite eBay atteinte : arret'
                 break
             if consec >= 8:
