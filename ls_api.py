@@ -436,6 +436,12 @@ def ls_ebay_create():
         if not category_id:
             return jsonify({'error': 'Categorie eBay introuvable pour ce titre'}), 502
 
+        if os.environ.get('EBAY_CREATE_ENGINE', 'inventory').strip().lower() != 'trading':
+            try:
+                return jsonify(_ebay_create_inventory(d, title, description, price, ship_id, pay_id, ret_id, category_id))
+            except _InvFail as e:
+                print('[ls/ebay_create] API Inventory KO, repli Trading : %s' % e, file=sys.stderr)
+
         specifics = ''
         for k, v in (d.get('item_specifics') or {}).items():
             vals = [x for x in (v if isinstance(v, list) else [v]) if str(x or '').strip()]
@@ -2908,3 +2914,135 @@ def ls_ebay_migrate():
         return jsonify({'http': r.status_code, 'data': j})
     except Exception as e:
         return jsonify({'error': str(e)[:300]}), 500
+
+
+
+# --------------------------------------------------------------------------
+# Creation d'annonce via l'API REST Inventory (remplace AddFixedPriceItem, fin des API Trading le 30/06/2027).
+# Repli automatique sur Trading si l'API Inventory refuse AVANT publication (variable EBAY_CREATE_ENGINE=trading
+# pour forcer l'ancienne methode).
+# --------------------------------------------------------------------------
+_INV = 'https://api.ebay.com/sell/inventory/v1'
+_COND_ENUM = {'1000': 'NEW', '1500': 'NEW_OTHER', '1750': 'NEW_WITH_DEFECTS', '2000': 'CERTIFIED_REFURBISHED',
+              '2010': 'EXCELLENT_REFURBISHED', '2020': 'VERY_GOOD_REFURBISHED', '2030': 'GOOD_REFURBISHED',
+              '2500': 'SELLER_REFURBISHED', '2750': 'LIKE_NEW', '3000': 'USED_EXCELLENT',
+              '4000': 'USED_VERY_GOOD', '5000': 'USED_GOOD', '6000': 'USED_ACCEPTABLE',
+              '7000': 'FOR_PARTS_OR_NOT_WORKING'}
+_INV_LOC = {'key': ''}
+
+
+class _InvFail(Exception):
+    """Echec definitif de l'API Inventory avant publication : le repli Trading est sans risque de doublon."""
+
+
+def _inv_req(method, path, body=None, params=None, tk=None):
+    r = requests.request(method, _INV + path, params=params, json=body, timeout=60,
+                         headers={'Authorization': 'Bearer ' + tk, 'Content-Type': 'application/json',
+                                  'Accept': 'application/json', 'Content-Language': 'en-US'})
+    try:
+        j = r.json() if r.content else {}
+    except Exception:
+        j = {'raw': r.text[:300]}
+    return r.status_code, j
+
+
+def _inv_err(j):
+    errs = (j or {}).get('errors') or []
+    msg = ' ; '.join(str(e.get('longMessage') or e.get('message') or '')[:220] for e in errs[:3])
+    return msg or str(j)[:220]
+
+
+def _inv_location(tk):
+    if _INV_LOC['key']:
+        return _INV_LOC['key']
+    key = os.environ.get('EBAY_LOCATION_KEY', '').strip()
+    if not key:
+        st, j = _inv_req('GET', '/location', tk=tk)
+        locs = [l for l in (j.get('locations') or []) if l.get('merchantLocationStatus') == 'ENABLED']
+        fr = [l for l in locs if ((l.get('location') or {}).get('address') or {}).get('country') == 'FR']
+        fr.sort(key=lambda l: 0 if ((l.get('location') or {}).get('address') or {}).get('postalCode') else 1)
+        pick = (fr or locs or [None])[0]
+        if pick:
+            key = pick.get('merchantLocationKey') or ''
+    if not key:
+        key = 'FR_26200'
+        st, j = _inv_req('POST', '/location/' + key,
+                         {'location': {'address': {'country': 'FR', 'postalCode': '26200'}},
+                          'locationTypes': ['WAREHOUSE'], 'merchantLocationStatus': 'ENABLED', 'name': 'France'}, tk=tk)
+        if st not in (200, 201, 204):
+            raise _InvFail('lieu de stock : %s %s' % (st, _inv_err(j)))
+    _INV_LOC['key'] = key
+    return key
+
+
+def _ebay_create_inventory(d, title, description, price, ship_id, pay_id, ret_id, category_id):
+    from urllib.parse import quote as _q
+    try:
+        tk = _ebay_user_token()
+    except StoreError as e:
+        raise _InvFail(str(e))
+    sku = str(d.get('sku') or '').strip()
+    if not sku:
+        raise _InvFail('SKU manquant')
+    aspects = {}
+    for k, v in (d.get('item_specifics') or {}).items():
+        vals = [str(x).strip()[:65] for x in (v if isinstance(v, list) else [v]) if str(x or '').strip()]
+        if k and vals:
+            aspects[str(k)[:65]] = vals[:30]
+    imgs = [u for u in (d.get('image_urls') or [])[:24] if u]
+    product = {'title': title, 'description': description or title}
+    if aspects:
+        product['aspects'] = aspects
+    if imgs:
+        product['imageUrls'] = imgs
+    item = {'product': product,
+            'condition': _COND_ENUM.get(str(d.get('condition_id') or '3000'), 'USED_EXCELLENT'),
+            'availability': {'shipToLocationAvailability': {'quantity': 1}}}
+    skuq = _q(sku, safe='')
+    st, j = _inv_req('PUT', '/inventory_item/' + skuq, item, tk=tk)
+    if st not in (200, 204):
+        raise _InvFail('inventory_item %s : %s' % (st, _inv_err(j)))
+    try:
+        offer = {'sku': sku, 'marketplaceId': 'EBAY_US', 'format': 'FIXED_PRICE', 'availableQuantity': 1,
+                 'categoryId': str(category_id), 'listingDescription': description or title, 'listingDuration': 'GTC',
+                 'pricingSummary': {'price': {'value': '%.2f' % price, 'currency': 'USD'}},
+                 'listingPolicies': {'fulfillmentPolicyId': ship_id, 'paymentPolicyId': pay_id,
+                                     'returnPolicyId': ret_id},
+                 'merchantLocationKey': _inv_location(tk)}
+        st, j = _inv_req('POST', '/offer', offer, tk=tk)
+        offer_id = (j or {}).get('offerId') if st in (200, 201) else None
+        if not offer_id:
+            # offre deja existante pour ce SKU (essai precedent) : on la reprend
+            st2, j2 = _inv_req('GET', '/offer', params={'sku': sku, 'marketplace_id': 'EBAY_US'}, tk=tk)
+            ex = [o for o in (j2.get('offers') or []) if o.get('offerId')]
+            if ex and ex[0].get('status') == 'PUBLISHED' and (ex[0].get('listing') or {}).get('listingId'):
+                return {'success': True, 'item_id': str(ex[0]['listing']['listingId']), 'ack': 'Success',
+                        'category_id': str(category_id), 'api': 'inventory', 'offer_id': ex[0]['offerId'],
+                        'warnings': ['annonce deja publiee pour ce SKU']}
+            if not ex:
+                raise _InvFail('offer %s : %s' % (st, _inv_err(j)))
+            offer_id = ex[0]['offerId']
+            st, j = _inv_req('PUT', '/offer/' + offer_id, offer, tk=tk)
+            if st not in (200, 204):
+                raise _InvFail('offer update %s : %s' % (st, _inv_err(j)))
+        try:
+            st, j = _inv_req('POST', '/offer/%s/publish' % offer_id, tk=tk)
+        except requests.exceptions.RequestException as e:
+            # resultat inconnu (delai depasse...) : pas de repli, risque de doublon
+            raise StoreError('publication eBay incertaine (%s) : verifie sur eBay avant de recommencer' % str(e)[:100])
+        listing_id = (j or {}).get('listingId')
+        if st != 200 or not listing_id:
+            raise _InvFail('publish %s : %s' % (st, _inv_err(j)))
+        res = {'success': True, 'item_id': str(listing_id), 'ack': 'Success', 'category_id': str(category_id),
+               'api': 'inventory', 'offer_id': offer_id}
+        warns = [str(w.get('message') or '')[:200] for w in ((j or {}).get('warnings') or [])][:3]
+        if warns:
+            res['warnings'] = warns
+        return res
+    except _InvFail:
+        # nettoyage : rien n'est publie, on retire l'article Inventory pour laisser la voie libre au repli
+        try:
+            _inv_req('DELETE', '/inventory_item/' + skuq, tk=tk)
+        except Exception:
+            pass
+        raise
