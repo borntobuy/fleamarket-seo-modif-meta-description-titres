@@ -657,6 +657,7 @@ function setProgress(pct, show) {
 function renderArticles() {
   document.getElementById('articlesTbody').innerHTML = '';
   articles.forEach((art, idx) => renderArticleRow(art, idx));
+  refreshSeries();
 }
 
 function renderArticleRow(art, idx) {
@@ -677,7 +678,8 @@ function renderArticleRow(art, idx) {
       <td>
         <textarea class="kw-input" id="kw-${idx}"
           placeholder="Dimensions (cm), marque, matière, état, couleur, époque…"
-          oninput="articles[${idx}].keywords=this.value">${esc(art.keywords)}</textarea>
+          oninput="articles[${idx}].keywords=this.value;refreshSeries()">${esc(art.keywords)}</textarea>
+        <div class="info-text" id="ser-${idx}" style="margin-top:3px"></div>
       </td>
       <td><span class="status-badge pending" id="status-${idx}">En attente</span></td>
       <td>
@@ -1479,13 +1481,66 @@ function _tok(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, 
 async function priceComparables(art) {
   const refs = await loadPriceRefs();
   if (!refs.length) return '';
-  const toks = new Set(_tok(art.title + ' ' + (art.category || '') + ' ' + (art.keywords || '')));
+  const toks = new Set(_tok(art.title + ' ' + (art.category || '') + ' ' + (kw(art) || '')));
   if (!toks.size) return '';
   const scored = refs.map(r => { let s = 0; _tok(r.t).forEach(w => { if (toks.has(w)) s++; }); return { r, s: s + (r.sold ? 0.5 : 0) }; })
     .filter(x => x.s >= 1.5).sort((a, b) => b.s - a.s).slice(0, 14);
   const lines = scored.map(x => `- ${x.r.t} : $${Math.round(x.r.p)} (${x.r.sold ? 'sold' : 'for sale'})`);
   const all = refs.map(r => r.p).sort((a, b) => a - b), med = all[Math.floor(all.length / 2)];
   return (lines.length ? lines.join('\n') : '(no close match in his history)') + `\nOverall median of his prices: $${Math.round(med)}.`;
+}
+
+// Notes de serie : "Les 15 prochains pots environ 10.5/10.5, le 14eme a une fêlure voir photo", posee sur le 1er article de la serie
+// (l'article qui porte la note = n°1). Les mesures s'appliquent aux N articles de la serie, la remarque au seul article du rang cite.
+function parseSeriesLine(line) {
+  const m = /\b(?:les|the)\s+(\d{1,3})\s+prochain\w*\s*(.*)$/i.exec(String(line || ''));
+  if (!m) return null;
+  const n = parseInt(m[1], 10), rest = m[2];
+  const re = /(\d{1,3})\s*(?:ieme|ième|eme|ème|ere|ère|er|e)(?![a-zà-ÿ0-9])/gi;
+  const ords = []; let mm;
+  while ((mm = re.exec(rest))) ords.push({ k: parseInt(mm[1], 10), i: mm.index, end: re.lastIndex });
+  const dimsPart = ords.length ? rest.slice(0, ords[0].i) : rest;
+  const dm = /\d+(?:[.,]\d+)?(?:\s*(?:\/|×|x)\s*\d+(?:[.,]\d+)?){0,2}/i.exec(dimsPart);
+  const dims = dm ? dm[0].replace(/,/g, '.').replace(/\s+/g, '') : '';
+  const remarks = ords.map((o, j) => {
+    let t = rest.slice(o.end, j + 1 < ords.length ? ords[j + 1].i : rest.length);
+    t = t.replace(/^[\s,;:.-]+/, '').trim();
+    for (let g = 0; g < 4; g++) t = t.replace(/(?:^|[\s,;.])(?:et|and|le|la|l')[\s,;.]*$/i, '').replace(/[\s,;.]+$/, '');
+    return { k: o.k, text: t };
+  });
+  for (let j = remarks.length - 2; j >= 0; j--) if (!remarks[j].text) remarks[j].text = remarks[j + 1].text;   // "le 3eme et le 7eme ont un éclat"
+  return { n, dims, approx: /environ|approx|about|~|≈/i.test(dimsPart), remarks };
+}
+function seriesFor(idx) {
+  for (let j = idx; j >= 0; j--) {
+    for (const ln of String(articles[j].keywords || '').split('\n')) {
+      const p = parseSeriesLine(ln);
+      if (p) { const rank = idx - j + 1; return rank > p.n ? null : Object.assign(p, { from: j, rank }); }
+    }
+  }
+  return null;
+}
+// Notes effectives d'un article = ses notes + celles de sa serie (c'est cette version que lisent tous les prompts)
+function kw(art) {
+  const base = String((art && art.keywords) || '');
+  const idx = articles.indexOf(art);
+  const s = idx >= 0 ? seriesFor(idx) : null;
+  if (!s) return base;
+  const own = base.split('\n').filter(l => !parseSeriesLine(l)).join('\n').trim();
+  const extra = [];
+  if (s.dims && !/\d/.test(own)) extra.push(s.dims);
+  if (s.approx) extra.push('Series note: all the pieces of this series are approximately the same size, so write "approximately" with the dimensions.');
+  const mine = s.remarks.find(r => r.k === s.rank && r.text);
+  if (mine) extra.push('Condition note for THIS item (see its photos): ' + mine.text);
+  return [own].concat(extra).filter(Boolean).join('\n');
+}
+function refreshSeries() {
+  articles.forEach((a, i) => {
+    const el = document.getElementById('ser-' + i); if (!el) return;
+    const s = seriesFor(i);
+    el.textContent = s ? `Série ${s.rank}/${s.n}` + (s.dims ? ` · mesures ${s.dims} cm` : '') +
+      (s.remarks.find(r => r.k === s.rank && r.text) ? ' · remarque : ' + s.remarks.find(r => r.k === s.rank).text : '') : '';
+  });
 }
 
 // Les dimensions du vendeur sont TOUJOURS en cm : on pre-calcule les pouces pour que le modele ne les confonde jamais
@@ -1566,7 +1621,7 @@ async function generateOne(idx) {
       { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: dataUrlToBase64(t) } }
     ]).flat();
 
-    const kwText = art.keywords.trim() || '(none)';
+    const kwText = kw(art).trim() || '(none)';
     art._comps = await priceComparables(art);
     const maxEbay = 80 - art.suffix.length - 1;
     const maxEtsy = maxEbay;
@@ -1592,7 +1647,7 @@ async function generateOne(idx) {
     Object.assign(g, cleanTM(g));
 
     // les mesures donnees doivent TOUJOURS figurer dans la description : sinon on fait ajouter le paragraphe manquant
-    if (convHint(art.keywords) && !/\d[\d.,]*\s*(cm|in)\b/i.test(htmlToPlain(desc))) {
+    if (convHint(kw(art)) && !/\d[\d.,]*\s*(cm|in)\b/i.test(htmlToPlain(desc))) {
       try {
         const t2 = await claudeCall([{ role: 'user', content: [{ type: 'text', text: `Here is a product description in HTML:\n${desc}\n\nIt is missing the measurements. Add ONE paragraph <p>...</p> just before the last paragraph (the tariff sentence) giving ALL the measurements below, inches first then centimetres in parentheses, for example "Measurements are 7.5 in wide x 6 in high (19 x 15 cm)".\nNotes (all numbers in CENTIMETRES): ${kwText}${convHint(kwText)}\nShorthand: values separated by "/" are WIDTH/HEIGHT for two values and WIDTH/DEPTH/HEIGHT for three; "-" in the last position is a height that varies; "ss" means "without". ${framedRule()}\nNever mention notes or the seller. Return ONLY the complete HTML description, nothing else.` }] }], 2500);
         const m2 = t2.match(/<div[\s\S]*<\/div>/i);
@@ -1860,7 +1915,7 @@ async function classifyAndFill(idx) {
   if (ebayC.length > 1 || etsyC.length > 1) {
     try {
       pick = await claudeJson(`Choose the most specific CORRECT leaf category on each marketplace for this item, as American buyers would browse for it. If none fits perfectly choose the closest.
-ITEM: ${g.keyword}. Title: ${base}. Seller notes: ${articles[idx].keywords || '(none)'}.
+ITEM: ${g.keyword}. Title: ${base}. Seller notes: ${kw(articles[idx]) || '(none)'}.
 Description: ${htmlToPlain(g.desc).slice(0, 700)}
 
 EBAY CANDIDATES:
@@ -1905,7 +1960,7 @@ async function fillEbay(art) {
   try {
     const r = await claudeJson(`Fill the eBay item specifics for this item. Use ONLY what the seller notes, the title and the description state or clearly show.
 ITEM: ${g.keyword}. Title: ${g.ebayTitle}.
-Seller notes: ${art.keywords || '(none)'}${convHint(art.keywords)}
+Seller notes: ${kw(art) || '(none)'}${convHint(kw(art))}
 Description: ${htmlToPlain(g.desc).slice(0, 1500)}
 
 ASPECTS FOR THIS CATEGORY:
@@ -1915,10 +1970,10 @@ Rules:
 - SelectionOnly aspects: the value MUST be copied exactly from the allowed list. FreeText aspects: the allowed list is only a guide, write the true value.
 - Every Required aspect must get a value: if truly unknown use "Does not apply" (Brand: "Unbranded").
 - Recommended and Optional aspects: include only when you are confident, otherwise leave them out.
-- Country/Region of Manufacture is France unless the seller says otherwise. ${parseDims(art.keywords) ? 'Do NOT fill Item Height / Item Width / Item Length / Item Depth / Item Diameter: they are filled automatically from the seller notes.' : 'The seller notes do not follow the standard width/height shorthand, so fill Item Height / Width / Length / Depth / Diameter yourself, only from the notes.'} Other dimensions only if the seller notes give them. The notes are in CENTIMETRES: aspects asking for inches get the pre-computed inch value with the unit (example 21.7 in), aspects asking for centimetres get the cm number with "cm"; NEVER put a cm number with "in". ${framedRule()} NEVER invent or estimate a dimension, leave the aspect out instead. Plain ASCII, max 60 characters per value.
+- Country/Region of Manufacture is France unless the seller says otherwise. ${parseDims(kw(art)) ? 'Do NOT fill Item Height / Item Width / Item Length / Item Depth / Item Diameter: they are filled automatically from the seller notes.' : 'The seller notes do not follow the standard width/height shorthand, so fill Item Height / Width / Length / Depth / Diameter yourself, only from the notes.'} Other dimensions only if the seller notes give them. The notes are in CENTIMETRES: aspects asking for inches get the pre-computed inch value with the unit (example 21.7 in), aspects asking for centimetres get the cm number with "cm"; NEVER put a cm number with "in". ${framedRule()} NEVER invent or estimate a dimension, leave the aspect out instead. Plain ASCII, max 60 characters per value.
 - Aspects marked "up to N values" may be an array of strings.
 Return ONLY JSON: {"Aspect name":"value"} using the exact aspect names.`, 1500);
-    return fillRequired(asp, applyDims(asp, r || {}, art.keywords, [art.title, g.keyword, g.ebayTitle, art.keywords].join(' ')));
+    return fillRequired(asp, applyDims(asp, r || {}, kw(art), [art.title, g.keyword, g.ebayTitle, kw(art)].join(' ')));
   } catch (_) { return {}; }
 }
 // eBay refuse l'annonce si un champ OBLIGATOIRE est vide : quand l'info n'existe vraiment pas, on met « Does not apply » (= non renseigné)
@@ -2045,7 +2100,7 @@ async function fillEtsy(art) {
   try {
     const r = await claudeJson(`Choose Etsy listing attributes for this item. Use ONLY what the notes, title and description state or clearly show; leave out any attribute you are not confident about unless it is REQUIRED (then choose the closest option).
 ITEM: ${g.keyword}. Title: ${g.etsyTitle}.
-Seller notes: ${art.keywords || '(none)'}${convHint(art.keywords)}
+Seller notes: ${kw(art) || '(none)'}${convHint(kw(art))}
 ${framedRule()} Dimension attributes: the notes are in centimetres, use the pre-computed inch values when inches are needed.
 Description: ${htmlToPlain(g.desc).slice(0, 1200)}
 
