@@ -2058,7 +2058,10 @@ def ls_stock_desc_update():
                 inner += '<Description><![CDATA[%s]]></Description>' % html.replace(']]>', ']]]]><![CDATA[>')
             root = _ebay_call('ReviseFixedPriceItem', '<Item>%s</Item>' % inner)
             errs = [e for e in _errors(root) if e[0] == 'Error']
-            res['ebay'] = {'error': errs[0][1][:150]} if errs else {'ok': True}
+            if errs and 'inventory-based' in errs[0][1].lower():
+                res['ebay'] = _ebay_inv_revise(refs['ebay']['id'], j.get('sku') or refs['ebay'].get('sku') or '', title, html)
+            else:
+                res['ebay'] = {'error': errs[0][1][:150]} if errs else {'ok': True}
         except Exception as e:
             res['ebay'] = {'error': str(e)[:150]}
     if 'shopify' in refs and refs['shopify'].get('id'):
@@ -3174,3 +3177,41 @@ def ls_ebay_migrate_stop():
 def ls_ping():
     # Route ultra-legere pour le cron de reveil (aucun appel externe, reponse immediate)
     return 'ok', 200, {'Cache-Control': 'no-store', 'Content-Type': 'text/plain'}
+
+
+
+def _ebay_inv_revise(item_id, sku, title, html):
+    """Titre / description d'une annonce migree vers l'API Inventory (la revision Trading est refusee pour ces annonces)."""
+    from urllib.parse import quote as _q
+    tk = _ebay_user_token()
+    if not sku:
+        root = _ebay_call('GetItem', '<ItemID>%s</ItemID><DetailLevel>ReturnAll</DetailLevel>' % xml_escape(item_id))
+        it = root.find('.//%sItem' % EBAY_NS)
+        sku = _t(it, EBAY_NS + 'SKU') if it is not None else ''
+    if not sku:
+        return {'error': 'SKU eBay introuvable'}
+    skuq = _q(sku, safe='')
+    st, inv = _inv_req('GET', '/inventory_item/' + skuq, tk=tk)
+    if st != 200:
+        return {'error': ('inventory_item %s : %s' % (st, _inv_err(inv)))[:150]}
+    prod = inv.get('product') or {}
+    if title:
+        prod['title'] = title[:80]
+    if html:
+        prod['description'] = html
+    body = {k: v for k, v in inv.items() if k not in ('sku', 'locale', 'groupIds', 'inventoryItemGroupKeys')}
+    body['product'] = prod
+    st, j = _inv_req('PUT', '/inventory_item/' + skuq, body, tk=tk)
+    if st not in (200, 204):
+        return {'error': ('inventory_item PUT %s : %s' % (st, _inv_err(j)))[:150]}
+    if html:
+        st, jo = _inv_req('GET', '/offer', params={'sku': sku, 'marketplace_id': 'EBAY_US'}, tk=tk)
+        offs = [o for o in (jo.get('offers') or []) if o.get('offerId')]
+        pub = [o for o in offs if str((o.get('listing') or {}).get('listingId') or '') == str(item_id)] or offs
+        for o in pub[:1]:
+            ob = {k: v for k, v in o.items() if k not in ('offerId', 'status', 'listing')}
+            ob['listingDescription'] = html
+            st, j = _inv_req('PUT', '/offer/' + o['offerId'], ob, tk=tk)
+            if st not in (200, 204):
+                return {'error': ('offer PUT %s : %s' % (st, _inv_err(j)))[:150]}
+    return {'ok': True}
