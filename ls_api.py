@@ -3167,3 +3167,10 @@ def ls_ebay_migrate_status():
 def ls_ebay_migrate_stop():
     _MIG['stop'] = True
     return jsonify({'stopping': True})
+
+
+
+@ls_bp.route('/ls/ping')
+def ls_ping():
+    # Route ultra-legere pour le cron de reveil (aucun appel externe, reponse immediate)
+    return 'ok', 200, {'Cache-Control': 'no-store', 'Content-Type': 'text/plain'}
