@@ -1034,6 +1034,8 @@ def _deactivate(plat, ref):
         root = _ebay_call('EndFixedPriceItem',
                           '<ItemID>%s</ItemID><EndingReason>NotAvailable</EndingReason>' % xml_escape(ref['id']))
         errs = [e for e in _errors(root) if e[0] == 'Error']
+        if errs and 'inventory-based' in errs[0][1].lower():
+            return _ebay_inv_end(ref['id'])
         if errs:
             raise StoreError('eBay : ' + errs[0][1][:120])
         return 'eBay -> termine'
@@ -2059,7 +2061,7 @@ def ls_stock_desc_update():
             root = _ebay_call('ReviseFixedPriceItem', '<Item>%s</Item>' % inner)
             errs = [e for e in _errors(root) if e[0] == 'Error']
             if errs and 'inventory-based' in errs[0][1].lower():
-                res['ebay'] = _ebay_inv_revise(refs['ebay']['id'], j.get('sku') or refs['ebay'].get('sku') or '', title, html)
+                res['ebay'] = _ebay_inv_revise(refs['ebay']['id'], j.get('sku') or refs['ebay'].get('sku') or '', title, html, j.get('aspects'))
             else:
                 res['ebay'] = {'error': errs[0][1][:150]} if errs else {'ok': True}
         except Exception as e:
@@ -3180,7 +3182,7 @@ def ls_ping():
 
 
 
-def _ebay_inv_revise(item_id, sku, title, html):
+def _ebay_inv_revise(item_id, sku, title, html, aspects=None):
     """Titre / description d'une annonce migree vers l'API Inventory (la revision Trading est refusee pour ces annonces)."""
     from urllib.parse import quote as _q
     tk = _ebay_user_token()
@@ -3199,6 +3201,11 @@ def _ebay_inv_revise(item_id, sku, title, html):
         prod['title'] = title[:80]
     if html:
         prod['description'] = html
+    if aspects:
+        pa = dict(prod.get('aspects') or {})
+        for ak, av in aspects.items():
+            pa[str(ak)[:65]] = [str(x)[:65] for x in (av if isinstance(av, list) else [av])]
+        prod['aspects'] = pa
     # corps minimal : on ne renvoie que les champs modifiables (le poids 0 laisse par la migration est refuse par eBay)
     body = {k: v for k, v in inv.items() if k in ('condition', 'conditionDescription', 'packageWeightAndSize')}
     pw = body.get('packageWeightAndSize') or {}
@@ -3222,3 +3229,23 @@ def _ebay_inv_revise(item_id, sku, title, html):
             if st not in (200, 204):
                 return {'error': ('offer PUT %s : %s' % (st, _inv_err(j)))[:150]}
     return {'ok': True}
+
+
+
+def _ebay_inv_end(item_id):
+    """Termine une annonce migree vers l'API Inventory (EndFixedPriceItem est refuse pour ces annonces) : retrait de l'offre."""
+    tk = _ebay_user_token()
+    root = _ebay_call('GetItem', '<ItemID>%s</ItemID><DetailLevel>ReturnAll</DetailLevel>' % xml_escape(item_id))
+    it = root.find('.//%sItem' % EBAY_NS)
+    sku = _t(it, EBAY_NS + 'SKU') if it is not None else ''
+    if not sku:
+        raise StoreError('eBay : SKU introuvable')
+    st, jo = _inv_req('GET', '/offer', params={'sku': sku, 'marketplace_id': 'EBAY_US'}, tk=tk)
+    offs = [o for o in (jo.get('offers') or []) if o.get('offerId') and o.get('status') == 'PUBLISHED']
+    pub = [o for o in offs if str((o.get('listing') or {}).get('listingId') or '') == str(item_id)] or offs
+    if not pub:
+        raise StoreError('eBay : aucune offre publiee pour ce SKU')
+    st, j = _inv_req('POST', '/offer/%s/withdraw' % pub[0]['offerId'], tk=tk)
+    if st not in (200, 204):
+        raise StoreError(('eBay : retrait %s %s' % (st, _inv_err(j)))[:150])
+    return 'eBay -> termine'
