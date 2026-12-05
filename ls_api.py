@@ -3199,7 +3199,14 @@ def _ebay_inv_revise(item_id, sku, title, html):
         prod['title'] = title[:80]
     if html:
         prod['description'] = html
-    body = {k: v for k, v in inv.items() if k not in ('sku', 'locale', 'groupIds', 'inventoryItemGroupKeys')}
+    # corps minimal : on ne renvoie que les champs modifiables (le poids 0 laisse par la migration est refuse par eBay)
+    body = {k: v for k, v in inv.items() if k in ('condition', 'conditionDescription', 'packageWeightAndSize')}
+    pw = body.get('packageWeightAndSize') or {}
+    if not float((pw.get('weight') or {}).get('value') or 0) > 0:
+        body.pop('packageWeightAndSize', None)
+    qty = ((inv.get('availability') or {}).get('shipToLocationAvailability') or {}).get('quantity')
+    if qty is not None:
+        body['availability'] = {'shipToLocationAvailability': {'quantity': qty}}
     body['product'] = prod
     st, j = _inv_req('PUT', '/inventory_item/' + skuq, body, tk=tk)
     if st not in (200, 204):
